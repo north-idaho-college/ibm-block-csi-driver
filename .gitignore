@@ -13,3 +13,6 @@ csi_general/
 docs/.vscode/settings.json
 RELEASE.md
 reference/
+.venv
+venv
+tmp
