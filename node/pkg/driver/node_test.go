@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/golang/mock/gomock"
@@ -94,7 +96,7 @@ func TestSANtricityDeviceLifecycle(t *testing.T) {
 	const lun = 5
 	paths := []string{"sdb", "sdc"}
 
-	for _, operation := range []string{"stage", "publish", "publish mismatch", "unstage", "expand", "stats"} {
+	for _, operation := range []string{"stage", "publish", "publish mismatch", "unstage", "expand", "unmounted expand", "stats"} {
 		t.Run(operation, func(t *testing.T) {
 			ctl := gomock.NewController(t)
 			utils := mocks.NewMockNodeUtilsInterface(ctl)
@@ -112,27 +114,36 @@ func TestSANtricityDeviceLifecycle(t *testing.T) {
 			case "unstage", "expand", "stats":
 				utils.EXPECT().GetMountedDevice(stagingPath).Return(dev, nil)
 				helper.EXPECT().VerifySantricityMount(ref, dev).DoAndReturn(resolver.VerifySantricityMount)
-				exec.EXPECT().IoutilReadFile("/sys/block/"+dm+"/dm/uuid").Return([]byte("mpath-"+wwid+"\n"), nil)
+			case "unmounted expand":
+				utils.EXPECT().GetMountedDevice(stagingPath).Return("", nil)
+				helper.EXPECT().GetSantricityMpathDevice(ref, device_connectivity.SANtricityExpand).DoAndReturn(resolver.GetSantricityMpathDevice)
+				exec.EXPECT().IoutilReadDir("/sys/block").Return(nil, nil)
 			default:
-				helper.EXPECT().GetSantricityMpathDevice(ref, false).DoAndReturn(resolver.GetSantricityMpathDevice)
-				maps := wwid + "0,dm-40\n" + wwid + "," + dm + "\n"
-				exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutMultipathdCmd, "multipathd",
-					[]string{"show", "maps", "raw", "format", "%w,%d"}).Return([]byte(maps), nil)
+				helper.EXPECT().GetSantricityMpathDevice(ref, device_connectivity.SANtricityAttach).DoAndReturn(resolver.GetSantricityMpathDevice)
 			}
-			if operation == "unstage" || operation == "expand" {
+			maps := wwid + "0,dm-40\n" + wwid + "," + dm + "\n"
+			exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutMultipathdCmd, "multipathd",
+				[]string{"show", "maps", "raw", "format", "%w,%d"}).Return([]byte(maps), nil)
+			exec.EXPECT().IoutilReadFile("/sys/block/"+dm+"/dm/uuid").Return([]byte("mpath-"+wwid+"\n"), nil)
+			if operation == "expand" || operation == "unmounted expand" {
 				utils.EXPECT().DevicesAreNvme(dm).Return(driver.NotNVMe, nil)
 				utils.EXPECT().GetSysDevicesFromMpath(dm).Return(paths, nil)
 			}
-			inquiry := wwn
-			if operation == "publish mismatch" {
-				inquiry = wwn[:31] + "7"
+			slave, err := (fstest.MapFS{"sdb": {}}).Stat("sdb")
+			if err != nil {
+				t.Fatal(err)
 			}
-			exec.EXPECT().IsExecutable("sg_inq").Return(nil)
-			exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutSgInqCmd, "sg_inq",
-				[]string{"-p", "0x83", dev}).Return([]byte("Vendor Specific Identifier Extension:\n[0x"+inquiry+"]\n"), nil)
+			exec.EXPECT().IoutilReadDir("/sys/block/"+dm+"/slaves").Return([]os.FileInfo{slave}, nil)
+			slaveWWN := wwn
+			if operation == "publish mismatch" {
+				slaveWWN = wwn[:31] + "7"
+			} else {
+				exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutMultipathdCmd, "multipathd",
+					[]string{"show", "paths", "raw", "format", "%w,%d,%t,%T"}).Return([]byte(wwid+",sdb,active,ready\n"), nil)
+			}
+			exec.EXPECT().IoutilReadFile("/sys/block/"+dm+"/slaves/sdb/device/wwid").Return([]byte("naa."+slaveWWN+"\n"), nil)
 
 			ctx := context.Background()
-			var err error
 			capability := &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
 				AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}
 			switch operation {
@@ -168,10 +179,11 @@ func TestSANtricityDeviceLifecycle(t *testing.T) {
 			case "unstage":
 				utils.EXPECT().GetPodPath(stagingPath).Return(stagingPath)
 				utils.EXPECT().IsNotMountPoint(stagingPath).Return(false, nil)
-				gomock.InOrder(mounter.EXPECT().Unmount(stagingPath), helper.EXPECT().FlushMultipathDevice(dm), helper.EXPECT().RemovePhysicalDevice(paths))
+				utils.EXPECT().GetVolumeUuid(handle).DoAndReturn(realUtils.GetVolumeUuid)
+				gomock.InOrder(mounter.EXPECT().Unmount(stagingPath), helper.EXPECT().UnstageSantricityMap(ref, dev))
 				utils.EXPECT().StageInfoFileIsExist(path.Join(stagingPath, driver.StageInfoFilename)).Return(false)
 				_, err = node.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: handle, StagingTargetPath: stagingPath})
-			case "expand":
+			case "expand", "unmounted expand":
 				utils.EXPECT().GetPodPath(stagingPath).Return(stagingPath)
 				utils.EXPECT().RescanPhysicalDevices(paths).Return(nil)
 				utils.EXPECT().ExpandMpathDevice(dm).Return(nil)
@@ -219,7 +231,7 @@ func TestSANtricityUnstageMissingMap(t *testing.T) {
 				if tc.name == "different array" {
 					helper.EXPECT().GetMpathDevice(ref).Return("", missing)
 				} else {
-					helper.EXPECT().GetSantricityMpathDevice(ref, true).Return("", missing)
+					helper.EXPECT().GetSantricityMpathDevice(ref, device_connectivity.SANtricityUnstage).Return("", missing)
 				}
 			}
 			_, err := node.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{VolumeId: tc.handle, StagingTargetPath: "/stage"})
@@ -248,7 +260,7 @@ func TestSANtricityUnstageMountedNative(t *testing.T) {
 	}
 	utils.EXPECT().IsNotMountPoint("/stage").Return(true, nil)
 	utils.EXPECT().GetVolumeUuid(req.VolumeId).Return(ref)
-	helper.EXPECT().GetSantricityMpathDevice(ref, true).Return("", &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref})
+	helper.EXPECT().GetSantricityMpathDevice(ref, device_connectivity.SANtricityUnstage).Return("", &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref})
 	if _, err := node.NodeUnstageVolume(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}

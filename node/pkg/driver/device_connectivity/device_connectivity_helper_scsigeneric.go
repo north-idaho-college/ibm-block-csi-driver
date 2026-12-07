@@ -44,8 +44,9 @@ type OsDeviceConnectivityHelperScsiGenericInterface interface {
 	RescanDevicesGetHostIds(lunId int, arrayIdentifiers []string) (map[int]bool, error)
 	RescanDevices(lunId int, arrayIdentifiers []string, hostIDs map[int]bool) error
 	GetMpathDevice(volumeId string) (string, error)
-	GetSantricityMpathDevice(volumeRef string, transportUnknown bool) (string, error)
+	GetSantricityMpathDevice(volumeRef string, mode SANtricityLookupMode) (string, error)
 	VerifySantricityMount(volumeRef, device string) error
+	UnstageSantricityMap(volumeRef, device string) error
 	FlushMultipathDevice(mpathDevice string) error
 	RemovePhysicalDevice(sysDevices []string) error
 	RemoveGhostDevice(lun int) error
@@ -381,18 +382,6 @@ func (r OsDeviceConnectivityHelperScsiGeneric) FlushDeviceBuffers(deviceName str
 	return nil
 }
 
-func (r OsDeviceConnectivityHelperScsiGeneric) flushDevicesBuffers(deviceNames []string) error {
-	logger.Debugf("executing commands : {%v %v} on devices : {%v} and timeout : {%v} mseconds", blockDevCmd, flushBufsFlag, deviceNames, TimeOutBlockDevCmd)
-	for _, deviceName := range deviceNames {
-		err := r.FlushDeviceBuffers(deviceName)
-		if err != nil {
-			return err
-		}
-	}
-	logger.Debugf("Finished executing commands: {%v %v}", blockDevCmd, flushBufsFlag)
-	return nil
-}
-
 func (r OsDeviceConnectivityHelperScsiGeneric) FlushMultipathDevice(mpathDevice string) error {
 	err := r.FlushDeviceBuffers(mpathDevice)
 	if err != nil {
@@ -424,9 +413,19 @@ func (r OsDeviceConnectivityHelperScsiGeneric) FlushMultipathDevice(mpathDevice 
 }
 
 func (r OsDeviceConnectivityHelperScsiGeneric) RemovePhysicalDevice(sysDevices []string) error {
-	flushErr := r.flushDevicesBuffers(sysDevices)
-	if flushErr != nil {
-		return flushErr
+	return r.removePhysicalDevices(sysDevices, nil)
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) removePhysicalDevices(sysDevices []string, verify func(string) error) error {
+	for _, name := range sysDevices {
+		if verify != nil {
+			if err := verify(name); err != nil {
+				return err
+			}
+		}
+		if err := r.FlushDeviceBuffers(name); err != nil {
+			return err
+		}
 	}
 
 	// sysDevices  = sdb, sda,...
@@ -444,7 +443,7 @@ func (r OsDeviceConnectivityHelperScsiGeneric) RemovePhysicalDevice(sysDevices [
 
 		filename := fmt.Sprintf(sysDeviceDeletePathFormat, deviceName)
 
-		if f, err = os.OpenFile(filename, os.O_APPEND|os.O_WRONLY, 0200); err != nil {
+		if f, err = r.Executer.OsOpenFile(filename, os.O_APPEND|os.O_WRONLY, 0200); err != nil {
 			if os.IsNotExist(err) {
 				logger.Warningf("Idempotency: Block device {%v} was not found on the system, so skip deleting it", deviceName)
 				continue
@@ -455,8 +454,13 @@ func (r OsDeviceConnectivityHelperScsiGeneric) RemovePhysicalDevice(sysDevices [
 		}
 
 		defer f.Close()
-
-		if _, err := f.WriteString("1"); err != nil {
+		if verify != nil {
+			// Check after opening so the write cannot follow a reused sdX name.
+			if err := verify(deviceName); err != nil {
+				return err
+			}
+		}
+		if _, err := r.Executer.FileWriteString(f, "1"); err != nil {
 			logger.Errorf("Error while writing to file : {%v}. error: {%v}", filename, err.Error())
 			return err // TODO: maybe we need to just swallow the error and continnue??
 		}

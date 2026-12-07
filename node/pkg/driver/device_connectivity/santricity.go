@@ -1,150 +1,382 @@
 package device_connectivity
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"syscall"
 )
 
 var (
-	santricityVolumeRef = regexp.MustCompile(`^02000000([[:xdigit:]]{32})$`)
-	legacySANtricityRef = regexp.MustCompile(`^(03000000)?[[:xdigit:]]{32}$`)
-	dmKernelName        = regexp.MustCompile(`^dm-[0-9]+$`)
+	santricityRef = regexp.MustCompile(`^(02000000|03000000)?([[:xdigit:]]{32})$`)
+	dmKernelName  = regexp.MustCompile(`^dm-[0-9]+$`)
 )
 
-func (r OsDeviceConnectivityHelperScsiGeneric) GetSantricityMpathDevice(volumeRef string, transportUnknown bool) (string, error) {
-	match := santricityVolumeRef.FindStringSubmatch(volumeRef)
-	if len(match) == 0 {
-		if legacySANtricityRef.MatchString(volumeRef) && (transportUnknown || len(volumeRef) == 32) {
-			return r.GetMpathDevice(volumeRef)
-		}
-		return "", fmt.Errorf("unsupported SANtricity SCSI volume reference %q", volumeRef)
+type SANtricityLookupMode int
+
+const (
+	SANtricityAttach SANtricityLookupMode = iota // explicit iSCSI stage or raw publish
+	SANtricityExpand
+	SANtricityUnstage
+)
+
+type santricityIDs struct {
+	native string
+	// Linux map WWID -> expected cached WWID on each slave.
+	maps   map[string]string
+	legacy []string
+}
+
+func santricityDeviceIDs(ref string, mode SANtricityLookupMode) (santricityIDs, error) {
+	m := santricityRef.FindStringSubmatch(strings.ToLower(ref))
+	if m == nil || (m[1] == "03000000" && mode == SANtricityAttach) {
+		return santricityIDs{}, fmt.Errorf("unsupported SANtricity reference %q", ref)
 	}
-	// Linux adds the SCSI designator type (3) to the NAA returned by sg_inq.
-	wwn := match[1]
-	wwid := "3" + wwn
-	if transportUnknown {
-		if device := r.nativeNVMeDevice(volumeRef); device != "" {
-			if err := r.requireNoSysfsID("/sys/block/dm-*/dm/uuid", "mpath-"+wwid); err != nil {
-				return "", fmt.Errorf("cannot select native NVMe device %s: %w", device, err)
+	ids := santricityIDs{native: m[2], maps: make(map[string]string)}
+	if m[1] != "03000000" {
+		ids.maps["3"+m[2]] = "naa." + m[2]
+	}
+	if m[1] != "02000000" {
+		// Preserve the generic resolver's legacy ID/NGUID candidates. Never
+		// strip 03000000 to derive a SCSI WWID. Only complete IDs authorize use.
+		ids.legacy = []string{m[0], convertScsiIdToNguid(m[0])}
+		for _, id := range ids.legacy {
+			if len(id) == 32 {
+				ids.maps["3"+id] = "naa." + id
 			}
-			if err := r.requireNoSysfsID("/sys/block/sd*/device/wwid", "naa."+wwn); err != nil {
+			if mode != SANtricityAttach {
+				for _, prefix := range []string{"eui.", "uuid.", ""} {
+					ids.maps[prefix+id] = prefix + id
+				}
+			}
+		}
+	}
+	return ids, nil
+}
+
+func normalizedID(value string) string {
+	id := strings.ToLower(strings.TrimSpace(value))
+	if strings.HasPrefix(id, "uuid.") {
+		id = strings.ReplaceAll(id, "-", "")
+	}
+	return id
+}
+
+func (ids santricityIDs) legacyMatch(id string) bool {
+	for _, v := range ids.legacy {
+		if strings.Contains(id, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ids santricityIDs) matchesNative(id string) bool {
+	return id == ids.native || id == "eui."+ids.native || id == "uuid."+ids.native || id == "nguid."+ids.native
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) GetSantricityMpathDevice(ref string, mode SANtricityLookupMode) (string, error) {
+	ids, err := santricityDeviceIDs(ref, mode)
+	if err != nil {
+		return "", err
+	}
+	if mode != SANtricityAttach {
+		device, err := r.santricityNativeDevice(ids)
+		if err != nil {
+			return "", err
+		}
+		if device != "" {
+			if err := r.requireNoSysfsID(ids, device); err != nil {
 				return "", fmt.Errorf("cannot select native NVMe device %s: %w", device, err)
 			}
 			return device, nil
 		}
 	}
-	maps := GetDmsPathHelperGeneric{executer: r.Executer}
-	find := func() (string, error) {
-		var device string
-		_, err := maps.waitForMaps(wwid, WaitForMpathRetries, WaitForMpathWaitIntervalSec, MultipathdWildcardsVolumeIdAndMpath,
-			func(out string) (bool, error) {
-				var err error
-				device, err = santricityMap(out, wwid)
-				return device != "", err
-			})
-		return device, err
+	retries, interval := WaitForMpathRetries, WaitForMpathWaitIntervalSec
+	if mode == SANtricityUnstage {
+		retries, interval = 1, 0
 	}
-	dev, err := find()
-	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing {
+	dev, err := r.findSantricityMap(ids, retries, interval, "")
+	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing && mode != SANtricityUnstage {
 		if err := r.Helper.ReloadMultipath(); err != nil {
 			return "", err
 		}
-		dev, err = find()
+		dev, err = r.findSantricityMap(ids, retries, interval, "")
 	}
-	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing && transportUnknown {
-		// Flushing a map can succeed before removing its SCSI paths fails.
-		// Do not acknowledge detach on retry while the host still sees the LU.
-		if err := r.requireNoSysfsID("/sys/block/sd*/device/wwid", "naa."+wwn); err != nil {
+	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing && mode != SANtricityAttach {
+		if err := r.requireNoSysfsID(ids, ""); err != nil {
 			return "", err
 		}
 	}
+	return dev, err
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) findSantricityMap(ids santricityIDs, retries, interval int, mounted string) (string, error) {
+	maps := GetDmsPathHelperGeneric{executer: r.Executer}
+	var device, wwid string
+	_, err := maps.waitForMaps(ids.native, retries, interval, MultipathdWildcardsVolumeIdAndMpath, func(out string) (bool, error) {
+		var err error
+		device, wwid, err = ids.mapFromRows(out)
+		return device != "", err
+	})
 	if err != nil {
 		return "", err
 	}
-	if err := r.verifySantricityWWN(dev, wwn); err != nil {
+	if mounted != "" && device != mounted {
+		return "", fmt.Errorf("mounted device %s differs from discovered device %s", mounted, device)
+	}
+	if _, _, err := r.verifiedMapMembers(ids, device, wwid); err != nil {
 		return "", err
 	}
-	return dev, nil
+	return device, nil
 }
 
-func (r OsDeviceConnectivityHelperScsiGeneric) requireNoSysfsID(pattern, id string) error {
-	files, err := r.Executer.FilepathGlob(pattern)
+func sysfsGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV)
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) santricityNativeDevice(ids santricityIDs) (string, error) {
+	entries, err := r.Executer.IoutilReadDir("/sys/block")
+	if err != nil {
+		return "", err
+	}
+	var device string
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "nvme") {
+			continue
+		}
+		value, err := r.Executer.IoutilReadFile(filepath.Join("/sys/block", entry.Name(), "wwid"))
+		if sysfsGone(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		id := normalizedID(string(value))
+		if ids.matchesNative(id) {
+			held, err := r.hasMultipathHolder(entry.Name())
+			if err != nil {
+				return "", err
+			}
+			if held {
+				continue // A DM path, not a standalone native namespace.
+			}
+			if device != "" {
+				return "", fmt.Errorf("multiple native NVMe namespaces for %s", ids.native)
+			}
+			device = filepath.Join(DevPath, entry.Name())
+		}
+	}
+	return device, nil
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) hasMultipathHolder(name string) (bool, error) {
+	dir := filepath.Join("/sys/block", name, "holders")
+	holders, err := r.Executer.IoutilReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, h := range holders {
+		if !dmKernelName.MatchString(h.Name()) {
+			continue
+		}
+		id, err := r.Executer.IoutilReadFile(filepath.Join(dir, h.Name(), "dm/uuid"))
+		if err != nil {
+			return false, err
+		}
+		if strings.HasPrefix(normalizedID(string(id)), "mpath-") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Glob silently ignores directory traversal errors; an unreadable inventory
+// is not evidence that the volume is gone.
+func (r OsDeviceConnectivityHelperScsiGeneric) requireNoSysfsID(ids santricityIDs, selectedNative string) error {
+	entries, err := r.Executer.IoutilReadDir("/sys/block")
 	if err != nil {
 		return err
 	}
-	for _, file := range files {
+	for _, entry := range entries {
+		var attr string
+		switch {
+		case dmKernelName.MatchString(entry.Name()):
+			attr = "dm/uuid"
+		case strings.HasPrefix(entry.Name(), "sd"):
+			attr = "device/wwid"
+		case strings.HasPrefix(entry.Name(), "nvme") && filepath.Join(DevPath, entry.Name()) != selectedNative:
+			attr = "wwid"
+		default:
+			continue
+		}
+		file := filepath.Join("/sys/block", entry.Name(), attr)
 		value, err := r.Executer.IoutilReadFile(file)
+		if sysfsGone(err) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		if strings.EqualFold(strings.TrimSpace(string(value)), id) {
+		id := normalizedID(string(value))
+		if attr == "dm/uuid" {
+			wwid, ok := strings.CutPrefix(id, "mpath-")
+			if !ok {
+				continue
+			}
+			id = normalizedID(wwid)
+		}
+		// The native suffix is a veto only for an unproven SCSI reference.
+		// Never select such a device to mount, resize or delete.
+		if ids.maps[id] != "" || ids.legacyMatch(id) || ids.matchesNative(id) || id == "3"+ids.native || id == "naa."+ids.native {
 			return fmt.Errorf("device %s still exposes %s", file, id)
 		}
 	}
 	return nil
 }
 
-// For an existing filesystem mount or raw block bind, the kernel already
-// identifies the device. Never substitute a different map or NVMe namespace.
-func (r OsDeviceConnectivityHelperScsiGeneric) VerifySantricityMount(volumeRef, device string) error {
-	match := santricityVolumeRef.FindStringSubmatch(volumeRef)
-	if len(match) == 0 && !legacySANtricityRef.MatchString(volumeRef) {
-		return fmt.Errorf("unsupported SANtricity volume reference %q", volumeRef)
-	}
-	if len(match) == 0 || !dmKernelName.MatchString(filepath.Base(device)) {
-		discovered, err := r.GetMpathDevice(volumeRef)
-		if err != nil {
-			return err
-		}
-		if discovered != device {
-			return fmt.Errorf("mounted device %s differs from discovered device %s", device, discovered)
-		}
-		return nil
-	}
-	id, err := r.Executer.IoutilReadFile(filepath.Join("/sys/block", filepath.Base(device), "dm/uuid"))
+// Never substitute another map or namespace for the actual mounted device.
+func (r OsDeviceConnectivityHelperScsiGeneric) VerifySantricityMount(ref, device string) error {
+	ids, err := santricityDeviceIDs(ref, SANtricityExpand)
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(strings.TrimSpace(string(id)), "mpath-3"+match[1]) {
-		return fmt.Errorf("mounted device %s has unexpected DM UUID %q", device, strings.TrimSpace(string(id)))
+	if !strings.HasPrefix(filepath.Base(device), "nvme") {
+		_, err := r.findSantricityMap(ids, 1, 0, device)
+		return err
 	}
-	return r.verifySantricityWWN(device, match[1])
-}
-
-func (r OsDeviceConnectivityHelperScsiGeneric) verifySantricityWWN(dev, wwn string) error {
-	inquiryWWN, err := r.Helper.GetWwnByScsiInq(dev)
+	found, err := r.santricityNativeDevice(ids)
 	if err != nil {
-		// The map exists. Do not let an unreadable VPD page look like a
-		// missing map (which would make NodeUnstageVolume skip cleanup).
-		return fmt.Errorf("cannot verify SANtricity map %s: %w", dev, err)
+		return err
 	}
-	if !strings.EqualFold(inquiryWWN, wwn) {
-		return &ErrorWrongDeviceFound{dev, wwn, inquiryWWN}
+	if found != device {
+		return fmt.Errorf("mounted device %s differs from discovered device %s", device, found)
 	}
 	return nil
 }
 
-func santricityMap(output, wwid string) (string, error) {
-	var device string
+func (ids santricityIDs) mapFromRows(output string) (device, wwid string, err error) {
 	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		id, name, ok := strings.Cut(line, mpathdSeparator)
-		name = strings.TrimSpace(name)
-		if !ok || strings.TrimSpace(id) == "" || !dmKernelName.MatchString(name) {
-			return "", fmt.Errorf("invalid multipathd %%w,%%d row: %q", line)
+		fields := strings.Split(line, mpathdSeparator)
+		if len(fields) != 2 || strings.TrimSpace(fields[0]) == "" || !dmKernelName.MatchString(strings.TrimSpace(fields[1])) {
+			return "", "", fmt.Errorf("invalid multipathd %%w,%%d row: %q", line)
 		}
-		if !strings.EqualFold(strings.TrimSpace(id), wwid) {
+		id := normalizedID(fields[0])
+		if ids.maps[id] == "" {
+			if ids.legacyMatch(id) || id == "3"+ids.native {
+				return "", "", fmt.Errorf("cannot verify legacy multipath WWID %q", id)
+			}
 			continue
 		}
-		path := filepath.Join(DevPath, name)
-		if device != "" && device != path {
-			return "", fmt.Errorf("multiple multipath devices for WWID %s: %s and %s", wwid, device, path)
+		path := filepath.Join(DevPath, strings.TrimSpace(fields[1]))
+		if device != "" && (device != path || wwid != id) {
+			return "", "", fmt.Errorf("multiple multipath devices for SANtricity volume: %s and %s", device, path)
 		}
-		device = path
+		device, wwid = path, id
 	}
-	return device, nil
+	return device, wwid, nil
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) verifiedMapMembers(ids santricityIDs, dev, expectedMapID string) (string, []string, error) {
+	base := filepath.Join("/sys/block", filepath.Base(dev))
+	value, err := r.Executer.IoutilReadFile(filepath.Join(base, "dm/uuid"))
+	if err != nil {
+		return "", nil, err
+	}
+	wwid, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(string(value))), "mpath-")
+	wwid = normalizedID(wwid)
+	want := ids.maps[wwid]
+	if !ok || want == "" || (expectedMapID != "" && wwid != expectedMapID) {
+		return "", nil, fmt.Errorf("device %s has unexpected DM UUID %q", dev, strings.TrimSpace(string(value)))
+	}
+	// Enumerate members, not */device/wwid: a member without a cached WWID
+	// must fail verification, not disappear from the set being verified.
+	slaves := filepath.Join(base, "slaves")
+	members, err := r.Executer.IoutilReadDir(slaves)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(members) == 0 {
+		return "", nil, fmt.Errorf("SANtricity map %s has no slave devices", dev)
+	}
+	var names []string
+	for _, member := range members {
+		attr := "device/wwid"
+		if !strings.HasPrefix(want, "naa.") {
+			if !strings.HasPrefix(member.Name(), "nvme") {
+				return "", nil, fmt.Errorf("expected NVMe member, found %s", member.Name())
+			}
+			attr = "wwid"
+		} else if !strings.HasPrefix(member.Name(), "sd") {
+			return "", nil, fmt.Errorf("expected SCSI member, found %s", member.Name())
+		}
+		if err := r.checkSysfsID(filepath.Join(slaves, member.Name(), attr), want); err != nil {
+			return "", nil, err
+		}
+		names = append(names, member.Name())
+	}
+	// %N includes ghost paths. Require a verified member marked both active
+	// by DM (%t) and ready by the daemon's path checker (%T), without SG_IO.
+	out, err := r.Executer.ExecuteWithTimeout(TimeOutMultipathdCmd, multipathdCmd, []string{"show", "paths", "raw", "format", "%w,%d,%t,%T"})
+	if err != nil {
+		return "", nil, err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Split(line, mpathdSeparator)
+		if len(f) == 4 && normalizedID(f[0]) == wwid && slices.Contains(names, strings.TrimSpace(f[1])) &&
+			strings.TrimSpace(f[2]) == "active" && strings.TrimSpace(f[3]) == "ready" {
+			return want, names, nil
+		}
+	}
+	return "", nil, fmt.Errorf("no active and ready path for SANtricity map %s (%s)", dev, wwid)
+}
+
+func (r OsDeviceConnectivityHelperScsiGeneric) checkSysfsID(file, want string) error {
+	value, err := r.Executer.IoutilReadFile(file)
+	if err != nil {
+		return err
+	}
+	if got := normalizedID(string(value)); got != want {
+		return fmt.Errorf("expected %s at %s, found %q", want, file, got)
+	}
+	return nil
+}
+
+// Revalidate after unmount; use only the members verified immediately
+// before the flush. A failed flush must not be followed by path deletion.
+func (r OsDeviceConnectivityHelperScsiGeneric) UnstageSantricityMap(ref, dev string) error {
+	ids, err := santricityDeviceIDs(ref, SANtricityUnstage)
+	if err != nil {
+		return err
+	}
+	want, members, err := r.verifiedMapMembers(ids, dev, "")
+	if err != nil {
+		return err
+	}
+	current, err := r.Executer.IoutilReadDir(filepath.Join("/sys/block", filepath.Base(dev), "slaves"))
+	if err != nil {
+		return err
+	}
+	if !slices.EqualFunc(current, members, func(f os.FileInfo, name string) bool { return f.Name() == name }) {
+		return fmt.Errorf("membership of SANtricity map %s changed before cleanup", dev)
+	}
+	if err := r.FlushMultipathDevice(filepath.Base(dev)); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(want, "naa.") {
+		return nil // DM over NVMe: never delete namespaces as SCSI paths.
+	}
+	if err := r.removePhysicalDevices(members, func(name string) error {
+		return r.checkSysfsID(filepath.Join("/sys/block", name, "device/wwid"), want)
+	}); err != nil {
+		return err
+	}
+	return r.requireNoSysfsID(ids, "")
 }

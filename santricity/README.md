@@ -40,10 +40,15 @@ The protocols supported by the driver (iSCSI, FC, NVMe) are defined in the confi
 
 For iSCSI data volumes with a `02000000` reference followed by a 32-hex WWN,
 the node looks for the exact multipath WWID (`3` followed by that WWN) and
-verifies the device WWN with SCSI inquiry. Existing PV handles retain the
-array reference; no volume handle migration or controller change is required.
-If the map or mounted device has a conflicting identity, the node returns an
-error rather than mounting, resizing, or removing it.
+requires multipathd to report at least one member as both active and ready.
+It verifies the kernel's cached map UUID (`mpath-3<WWN>`) and every slave's
+cached SCSI WWID (`naa.<WWN>`) in sysfs, without issuing SCSI inquiry to the map. A map with
+no members, unreadable or conflicting identities, or no reported active path
+is an error, not proof of detach. Unstage checks for an absent map once,
+without reloading multipath. Both an absent map and completed SCSI cleanup
+require a sysfs check for surviving map or path identities before success.
+Existing PV handles retain the array reference; no
+volume handle migration or controller change is required.
 
 If you use this driver, desire additional features already implemented in upstream driver and can assist with debugging (or development), create a feature request in Issues or ping me on X.
 

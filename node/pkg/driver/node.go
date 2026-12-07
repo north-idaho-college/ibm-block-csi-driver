@@ -371,7 +371,6 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	var mpathDevice string
-	mountedNative := false
 	if !isNotMounted {
 		if d.isSANtricityVolume(volumeID) {
 			mpathDevice, err = d.NodeUtils.GetMountedDevice(stagingPathWithHostPrefix)
@@ -380,8 +379,7 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 			}
 			// A direct NVMe mount may have been staged by serial and namespace
 			// rather than WWID. Only unmount it; there is no SCSI map to remove.
-			mountedNative = strings.HasPrefix(path.Base(mpathDevice), "nvme")
-			if !mountedNative {
+			if !strings.HasPrefix(path.Base(mpathDevice), "nvme") {
 				if err := d.OsDeviceConnectivityHelper.VerifySantricityMount(d.NodeUtils.GetVolumeUuid(volumeID), mpathDevice); err != nil {
 					return nil, status.Errorf(codes.Internal, "Cannot verify mounted SANtricity device: %v", err)
 				}
@@ -395,7 +393,7 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	}
 
 	if mpathDevice == "" {
-		mpathDevice, err = d.lookupDevice(volumeID, "", 0, "")
+		mpathDevice, err = d.lookupUnpublishedDevice(volumeID, device_connectivity.SANtricityUnstage)
 	}
 	if err != nil {
 		switch err.(type) {
@@ -410,45 +408,15 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 	baseDevice := path.Base(mpathDevice)
 
-	nvmeType := NVMeNative
-	if !mountedNative {
-		nvmeType, err = d.NodeUtils.DevicesAreNvme(baseDevice)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "Failed to determine device type for %s: %v", baseDevice, err)
+	if d.isSANtricityVolume(volumeID) {
+		if !strings.HasPrefix(baseDevice, "nvme") {
+			err = d.OsDeviceConnectivityHelper.UnstageSantricityMap(d.NodeUtils.GetVolumeUuid(volumeID), mpathDevice)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "Cannot clean up SANtricity map %s: %v", baseDevice, err)
+			}
 		}
-	}
-
-	switch nvmeType {
-	case NVMeNative:
-		// Native NVMe multipath: kernel manages everything, skip all cleanup
-		logger.Infof("Device %s is native NVMe: skipping multipath -f and SCSI device cleanup", baseDevice)
-
-	case NVMeNonNative:
-		// DM-multipath over NVMe: flush mpath only.
-		err = d.OsDeviceConnectivityHelper.FlushMultipathDevice(baseDevice)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "Multipath -f command failed for device %s: %v", baseDevice, err)
-		}
-		logger.Infof("Device %s is non-native NVMe: flushed multipath, skipping physical device removal", baseDevice)
-
-	case NotNVMe:
-		// SCSI (FC or iSCSI): flush mpath + delete sdX devices
-		sysDevices, err := d.NodeUtils.GetSysDevicesFromMpath(baseDevice)
-		if err != nil {
-			logger.Errorf("Error while trying to get sys devices for device %s: {%v}", baseDevice, err)
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		err = d.OsDeviceConnectivityHelper.FlushMultipathDevice(baseDevice)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "Multipath -f command failed for device %s: %v", baseDevice, err)
-		}
-		err = d.OsDeviceConnectivityHelper.RemovePhysicalDevice(sysDevices)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "Remove SCSI device failed for device %s: %v", baseDevice, err)
-		}
-
-	default:
-		return nil, status.Errorf(codes.Internal, "Unknown NVMe type for device %s", baseDevice)
+	} else if err := d.unstageDevice(baseDevice); err != nil {
+		return nil, err
 	}
 
 	stageInfoPath := path.Join(stagingTargetPath, StageInfoFilename)
@@ -459,8 +427,47 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	}
 
 	logger.Debugf("NodeUnStageVolume Finished: multipath device removed from host")
-
 	return &csi.NodeUnstageVolumeResponse{}, nil
+}
+
+func (d *NodeService) unstageDevice(baseDevice string) error {
+	nvmeType, err := d.NodeUtils.DevicesAreNvme(baseDevice)
+	if err != nil {
+		return status.Errorf(codes.Internal, "Failed to determine device type for %s: %v", baseDevice, err)
+	}
+	switch nvmeType {
+	case NVMeNative:
+		// Native NVMe multipath: kernel manages everything, skip all cleanup
+		logger.Infof("Device %s is native NVMe: skipping multipath -f and SCSI device cleanup", baseDevice)
+
+	case NVMeNonNative:
+		// DM-multipath over NVMe: flush mpath only.
+		err = d.OsDeviceConnectivityHelper.FlushMultipathDevice(baseDevice)
+		if err != nil {
+			return status.Errorf(codes.Internal, "Multipath -f command failed for device %s: %v", baseDevice, err)
+		}
+		logger.Infof("Device %s is non-native NVMe: flushed multipath, skipping physical device removal", baseDevice)
+
+	case NotNVMe:
+		// SCSI (FC or iSCSI): flush mpath + delete sdX devices
+		sysDevices, err := d.NodeUtils.GetSysDevicesFromMpath(baseDevice)
+		if err != nil {
+			logger.Errorf("Error while trying to get sys devices for device %s: {%v}", baseDevice, err)
+			return status.Error(codes.Internal, err.Error())
+		}
+		err = d.OsDeviceConnectivityHelper.FlushMultipathDevice(baseDevice)
+		if err != nil {
+			return status.Errorf(codes.Internal, "Multipath -f command failed for device %s: %v", baseDevice, err)
+		}
+		err = d.OsDeviceConnectivityHelper.RemovePhysicalDevice(sysDevices)
+		if err != nil {
+			return status.Errorf(codes.Internal, "Remove SCSI device failed for device %s: %v", baseDevice, err)
+		}
+
+	default:
+		return status.Errorf(codes.Internal, "Unknown NVMe type for device %s", baseDevice)
+	}
+	return nil
 }
 
 func (d *NodeService) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
@@ -838,16 +845,21 @@ func (d *NodeService) verifiedDeviceAtPath(volumeID, podPath string) (string, er
 	return device, nil
 }
 
-// Unstage and expand do not receive the transport in publish context.
 func (d *NodeService) lookupDevice(volumeID, connectivityType string, lun int, arraySerial string) (string, error) {
 	uuid := d.NodeUtils.GetVolumeUuid(volumeID)
-	if d.isSANtricityVolume(volumeID) && (connectivityType == "" || connectivityType == d.ConfigYaml.Connectivity_type.Iscsi) {
-		return d.OsDeviceConnectivityHelper.GetSantricityMpathDevice(uuid, connectivityType == "")
-	}
-	if connectivityType == "" {
-		return d.OsDeviceConnectivityHelper.GetMpathDevice(uuid)
+	if d.isSANtricityVolume(volumeID) && connectivityType == d.ConfigYaml.Connectivity_type.Iscsi {
+		return d.OsDeviceConnectivityHelper.GetSantricityMpathDevice(uuid, device_connectivity.SANtricityAttach)
 	}
 	return d.OsDeviceConnectivityMapping[connectivityType].GetMpathDevice(uuid, lun, arraySerial)
+}
+
+// Unstage and expand do not receive the transport in publish context.
+func (d *NodeService) lookupUnpublishedDevice(volumeID string, mode device_connectivity.SANtricityLookupMode) (string, error) {
+	uuid := d.NodeUtils.GetVolumeUuid(volumeID)
+	if d.isSANtricityVolume(volumeID) {
+		return d.OsDeviceConnectivityHelper.GetSantricityMpathDevice(uuid, mode)
+	}
+	return d.OsDeviceConnectivityHelper.GetMpathDevice(uuid)
 }
 
 func (d *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
@@ -879,7 +891,7 @@ func (d *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 		}
 	}
 	if err == nil && device == "" {
-		device, err = d.lookupDevice(volumeID, "", 0, "")
+		device, err = d.lookupUnpublishedDevice(volumeID, device_connectivity.SANtricityExpand)
 	}
 	if err != nil {
 		logger.Errorf("Error while discovering the device : {%v}", err.Error())
