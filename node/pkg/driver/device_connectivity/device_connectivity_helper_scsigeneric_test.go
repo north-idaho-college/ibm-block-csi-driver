@@ -221,6 +221,7 @@ func TestGetMpathDevice(t *testing.T) {
 			defer mockCtrl.Finish()
 
 			fakeExecuter := mocks.NewMockExecuterInterface(mockCtrl)
+			fakeExecuter.EXPECT().FilepathGlob("/sys/block/nvme*n*").Return(nil, nil)
 			fakeExecuter.EXPECT().ExecuteWithTimeout(
 				device_connectivity.TimeOutMultipathCmd,
 				"nvme",
@@ -500,7 +501,7 @@ func TestHelperWaitForDmToExist(t *testing.T) {
 			volumeIdVariations := []string{volumeUuid, volumeNguid}
 
 			fakeExecuter := mocks.NewMockExecuterInterface(mockCtrl)
-			args := []string{"show", "maps", "raw", "format", "\"", "%w,%d", "\""}
+			args := []string{"show", "maps", "raw", "format", "%w,%d"}
 			fakeExecuter.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutMultipathdCmd,
 				"multipathd", args).Return([]byte(tc.devices), tc.cmdReturnErr)
 			helperGeneric := device_connectivity.NewGetDmsPathHelperGeneric(fakeExecuter)
