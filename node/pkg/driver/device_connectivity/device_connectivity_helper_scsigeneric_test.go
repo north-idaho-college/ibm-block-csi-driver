@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/golang/mock/gomock"
 	"github.com/ibm/ibm-block-csi-driver/node/logger"
@@ -75,6 +76,122 @@ type ReloadMultipathReturn struct {
 
 type GetVolumeIdVariationsReturn struct {
 	err error
+}
+
+func TestSANtricityMapLookup(t *testing.T) {
+	const wwn = "600abcdef0123456789abcdef0123456"
+	const ref = "02000000" + wwn
+	const wwid = "3" + wwn
+	const dm = "/dev/dm-3"
+	notFound := &device_connectivity.MultipathDeviceNotFoundForVolumeError{}
+	for _, tc := range []struct {
+		name        string
+		rows        string
+		afterReload string
+		inquiry     string
+		inquiryErr  error
+		wantDevice  string
+		wantMissing bool
+		orphan      bool
+	}{
+		{name: "uppercase map", rows: strings.ToUpper(wwid) + ",dm-3", inquiry: wwn, wantDevice: dm},
+		{name: "appears after reload", rows: wwid + "0,dm-5", afterReload: wwid + ",dm-3", inquiry: wwn, wantDevice: dm},
+		{name: "partial or longer WWID", rows: wwid[1:] + ",dm-3\n" + wwid + "0,dm-4", wantMissing: true},
+		{name: "no map but a surviving SCSI path", rows: "", orphan: true},
+		{name: "ambiguous", rows: wwid + ",dm-3\n" + wwid + ",dm-4"},
+		{name: "malformed output", rows: "multipathd unavailable"},
+		{name: "wrong inquiry WWN", rows: wwid + ",dm-3", inquiry: "600abcdef0123456789abcdef0123457"},
+		{name: "inquiry failure is not an absent map", rows: wwid + ",dm-3", inquiryErr: notFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				exec := mocks.NewMockExecuterInterface(ctrl)
+				helper := mocks.NewMockOsDeviceConnectivityHelperInterface(ctrl)
+				r := NewOsDeviceConnectivityHelperScsiGenericForTest(exec, helper, nil)
+				query := func(rows string) *gomock.Call {
+					return exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutMultipathdCmd, "multipathd",
+						[]string{"show", "maps", "raw", "format", "%w,%d"}).Return([]byte(rows), nil)
+				}
+				first := query(tc.rows)
+				if tc.afterReload != "" || tc.wantMissing || tc.orphan {
+					retries := device_connectivity.WaitForMpathRetries
+					reload := helper.EXPECT().ReloadMultipath().Return(nil).After(first.Times(retries))
+					if tc.wantMissing || tc.orphan {
+						query(tc.rows).Times(retries).After(reload)
+					} else {
+						query(tc.afterReload).After(reload)
+					}
+					if tc.orphan || tc.wantMissing {
+						exec.EXPECT().FilepathGlob("/sys/block/nvme*n*").Return(nil, nil)
+						orphan := "/sys/block/sdz/device/wwid"
+						exec.EXPECT().FilepathGlob("/sys/block/sd*/device/wwid").Return([]string{orphan}, nil)
+						pathWWN := wwn
+						if !tc.orphan {
+							pathWWN = wwn[:31] + "7"
+						}
+						exec.EXPECT().IoutilReadFile(orphan).Return([]byte("naa."+pathWWN+"\n"), nil)
+					}
+				}
+				if tc.inquiry != "" || tc.inquiryErr != nil {
+					helper.EXPECT().GetWwnByScsiInq(dm).Return(tc.inquiry, tc.inquiryErr)
+				}
+				got, err := r.GetSantricityMpathDevice(ref, tc.orphan || tc.wantMissing)
+				_, missing := err.(*device_connectivity.MultipathDeviceNotFoundForVolumeError)
+				if got != tc.wantDevice || (err == nil) != (tc.wantDevice != "") || missing != tc.wantMissing {
+					t.Fatalf("got %q, %v (missing=%v)", got, err, missing)
+				}
+			})
+		})
+	}
+}
+
+func TestSANtricityReferenceGuard(t *testing.T) {
+	const wwn = "600abcdef0123456789abcdef0123456"
+	ctrl := gomock.NewController(t)
+	exec := mocks.NewMockExecuterInterface(ctrl)
+	r := device_connectivity.NewOsDeviceConnectivityHelperScsiGeneric(exec, false)
+	for _, ref := range []string{"", "02000000", "02000000" + wwn[:31], "02000000" + wwn + "0", "02000000" + wwn[:31] + "z", "03000000" + wwn} {
+		if dev, err := r.GetSantricityMpathDevice(ref, false); dev != "" || err == nil {
+			t.Errorf("unexpected result for %q: %q, %v", ref, dev, err)
+		}
+	}
+	for _, prefix := range []string{"02000000", "03000000"} {
+		if prefix == "02000000" {
+			exec.EXPECT().FilepathGlob("/sys/block/dm-*/dm/uuid").Return(nil, nil)
+			exec.EXPECT().FilepathGlob("/sys/block/sd*/device/wwid").Return(nil, nil)
+		}
+		exec.EXPECT().FilepathGlob("/sys/block/nvme*n*").Return([]string{"/sys/block/nvme0n1"}, nil)
+		exec.EXPECT().IoutilReadFile("/sys/block/nvme0n1/wwid").Return([]byte("eui."+wwn+"\n"), nil)
+		if dev, err := r.GetSantricityMpathDevice(prefix+strings.ToUpper(wwn), true); dev != "/dev/nvme0n1" || err != nil {
+			t.Errorf("native NVMe: got %q, %v", dev, err)
+		}
+		exec.EXPECT().FilepathGlob("/sys/block/nvme*n*").Return([]string{"/sys/block/nvme0n1"}, nil)
+		exec.EXPECT().IoutilReadFile("/sys/block/nvme0n1/wwid").Return([]byte("eui."+wwn), nil)
+		file := "/sys/block/dm-3/dm/uuid"
+		exec.EXPECT().FilepathGlob("/sys/block/dm-*/dm/uuid").Return([]string{file}, nil)
+		exec.EXPECT().IoutilReadFile(file).Return([]byte("mpath-3"+wwn), nil)
+		if dev, err := r.GetSantricityMpathDevice("02000000"+wwn, true); dev != "" || err == nil {
+			t.Errorf("ambiguous transport: got %q, %v", dev, err)
+		}
+		exec.EXPECT().IoutilReadFile(file).Return([]byte("mpath-3"+wwn[:31]+"7"), nil)
+		if err := r.VerifySantricityMount("02000000"+wwn, "/dev/dm-3"); err == nil {
+			t.Error("verified an unrelated mounted device")
+		}
+		// A repeated unstage of a detached native volume keeps the old
+		// typed not-found result, rather than trying to derive a SCSI WWID.
+		ref := "03000000" + wwn
+		helper := mocks.NewMockOsDeviceConnectivityHelperInterface(ctrl)
+		legacy := NewOsDeviceConnectivityHelperScsiGenericForTest(exec, helper, nil)
+		variants := []string{ref}
+		exec.EXPECT().FilepathGlob("/sys/block/nvme*n*").Return(nil, nil)
+		helper.EXPECT().GetVolumeIdVariations(ref).Return(variants)
+		helper.EXPECT().GetDmsPath(variants).Return("", &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref}).Times(2)
+		helper.EXPECT().ReloadMultipath().Return(nil)
+		if _, err := legacy.GetSantricityMpathDevice(ref, true); reflect.TypeOf(err) != reflect.TypeOf(&device_connectivity.MultipathDeviceNotFoundForVolumeError{}) {
+			t.Fatalf("detached legacy volume: got %v", err)
+		}
+	}
 }
 
 func TestGetMpathDevice(t *testing.T) {

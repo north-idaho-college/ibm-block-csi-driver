@@ -158,8 +158,7 @@ func (d *NodeService) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		// we can swallow the error here, since it's just for cleanliness
 	}
 
-	volumeUuid := d.NodeUtils.GetVolumeUuid(volumeID)
-	mpathDevice, err := osDeviceConnectivity.GetMpathDevice(volumeUuid, lun, arraySerial)
+	mpathDevice, err := d.lookupDevice(volumeID, connectivityType, lun, arraySerial)
 	logger.Debugf("Discovered device : {%v}", mpathDevice)
 	if err != nil {
 		logger.Errorf("Error while discovering the device : {%v}", err.Error())
@@ -371,7 +370,23 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		logger.Warningf("Failed to check if (%s), is mounted", stagingPathWithHostPrefix)
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	var mpathDevice string
+	mountedNative := false
 	if !isNotMounted {
+		if d.isSANtricityVolume(volumeID) {
+			mpathDevice, err = d.NodeUtils.GetMountedDevice(stagingPathWithHostPrefix)
+			if err != nil || mpathDevice == "" {
+				return nil, status.Errorf(codes.Internal, "Cannot identify device mounted at %s: %v", stagingTargetPath, err)
+			}
+			// A direct NVMe mount may have been staged by serial and namespace
+			// rather than WWID. Only unmount it; there is no SCSI map to remove.
+			mountedNative = strings.HasPrefix(path.Base(mpathDevice), "nvme")
+			if !mountedNative {
+				if err := d.OsDeviceConnectivityHelper.VerifySantricityMount(d.NodeUtils.GetVolumeUuid(volumeID), mpathDevice); err != nil {
+					return nil, status.Errorf(codes.Internal, "Cannot verify mounted SANtricity device: %v", err)
+				}
+			}
+		}
 		err = d.Mounter.Unmount(stagingTargetPath)
 		if err != nil {
 			logger.Errorf("Unmount failed. Target : %q, err : %v", stagingTargetPath, err.Error())
@@ -379,8 +394,9 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		}
 	}
 
-	volumeUuid := d.NodeUtils.GetVolumeUuid(volumeID)
-	mpathDevice, err := d.OsDeviceConnectivityHelper.GetMpathDevice(volumeUuid)
+	if mpathDevice == "" {
+		mpathDevice, err = d.lookupDevice(volumeID, "", 0, "")
+	}
 	if err != nil {
 		switch err.(type) {
 		case *device_connectivity.MultipathDeviceNotFoundForVolumeError:
@@ -394,9 +410,12 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 	baseDevice := path.Base(mpathDevice)
 
-	nvmeType, err := d.NodeUtils.DevicesAreNvme(baseDevice)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to determine device type for %s: %v", baseDevice, err)
+	nvmeType := NVMeNative
+	if !mountedNative {
+		nvmeType, err = d.NodeUtils.DevicesAreNvme(baseDevice)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "Failed to determine device type for %s: %v", baseDevice, err)
+		}
 	}
 
 	switch nvmeType {
@@ -523,13 +542,10 @@ func (d *NodeService) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		if errInfo != nil {
 			return nil, status.Error(codes.Internal, errInfo.Error())
 		}
-		osDeviceConnectivity, ok := d.OsDeviceConnectivityMapping[connectivityType]
-		if !ok {
+		if _, ok := d.OsDeviceConnectivityMapping[connectivityType]; !ok {
 			return nil, status.Errorf(codes.InvalidArgument, "Wrong connectivity type %s", connectivityType)
 		}
-
-		volumeUuid := d.NodeUtils.GetVolumeUuid(volumeID)
-		mpathDevice, errMpath := osDeviceConnectivity.GetMpathDevice(volumeUuid, lun, arraySerial)
+		mpathDevice, errMpath := d.lookupDevice(volumeID, connectivityType, lun, arraySerial)
 		if errMpath != nil {
 			logger.Errorf("Error while discovering the device : {%v}", errMpath.Error())
 			return nil, status.Error(codes.Internal, errMpath.Error())
@@ -780,8 +796,15 @@ func (d *NodeService) getVolumeStats(path string, volumeId string) (VolumeStatis
 			}
 		}
 	} else {
-		volumeUuid := d.NodeUtils.GetVolumeUuid(volumeId)
-		isVolumePathMatchesVolumeId, err := d.OsDeviceConnectivityHelper.IsVolumePathMatchesVolumeId(volumeUuid, path)
+		var isVolumePathMatchesVolumeId bool
+		if d.isSANtricityVolume(volumeId) {
+			var device string
+			device, err = d.verifiedDeviceAtPath(volumeId, path)
+			isVolumePathMatchesVolumeId = device != "" && err == nil
+		} else {
+			volumeUuid := d.NodeUtils.GetVolumeUuid(volumeId)
+			isVolumePathMatchesVolumeId, err = d.OsDeviceConnectivityHelper.IsVolumePathMatchesVolumeId(volumeUuid, path)
+		}
 		if err != nil {
 			return VolumeStatistics{}, status.Errorf(codes.Internal,
 				"Failed to determine if volume id [%q], is accessible on volume path [%q], error: %s",
@@ -797,6 +820,34 @@ func (d *NodeService) getVolumeStats(path string, volumeId string) (VolumeStatis
 		}
 	}
 	return volumeStats, nil
+}
+
+func (d *NodeService) isSANtricityVolume(volumeID string) bool {
+	array, _, ok := strings.Cut(volumeID, d.ConfigYaml.Parameters.Object_id_info.Delimiter)
+	return ok && array == "SANtricity"
+}
+
+func (d *NodeService) verifiedDeviceAtPath(volumeID, podPath string) (string, error) {
+	device, err := d.NodeUtils.GetMountedDevice(podPath)
+	if err != nil || device == "" {
+		return "", err
+	}
+	if err := d.OsDeviceConnectivityHelper.VerifySantricityMount(d.NodeUtils.GetVolumeUuid(volumeID), device); err != nil {
+		return "", err
+	}
+	return device, nil
+}
+
+// Unstage and expand do not receive the transport in publish context.
+func (d *NodeService) lookupDevice(volumeID, connectivityType string, lun int, arraySerial string) (string, error) {
+	uuid := d.NodeUtils.GetVolumeUuid(volumeID)
+	if d.isSANtricityVolume(volumeID) && (connectivityType == "" || connectivityType == d.ConfigYaml.Connectivity_type.Iscsi) {
+		return d.OsDeviceConnectivityHelper.GetSantricityMpathDevice(uuid, connectivityType == "")
+	}
+	if connectivityType == "" {
+		return d.OsDeviceConnectivityHelper.GetMpathDevice(uuid)
+	}
+	return d.OsDeviceConnectivityMapping[connectivityType].GetMpathDevice(uuid, lun, arraySerial)
 }
 
 func (d *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
@@ -816,8 +867,20 @@ func (d *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 	}
 	defer d.VolumeIdLocksMap.RemoveVolumeLock(volumeID, "NodeExpandVolume")
 
-	volumeUuid := d.NodeUtils.GetVolumeUuid(volumeID)
-	device, err := d.OsDeviceConnectivityHelper.GetMpathDevice(volumeUuid)
+	mountPointToExpand := req.GetStagingTargetPath()
+	if mountPointToExpand == "" {
+		mountPointToExpand = req.GetVolumePath()
+	}
+	var device string
+	if d.isSANtricityVolume(volumeID) {
+		device, err = d.verifiedDeviceAtPath(volumeID, d.NodeUtils.GetPodPath(mountPointToExpand))
+		if err == nil && device == "" && req.GetVolumePath() != mountPointToExpand {
+			device, err = d.verifiedDeviceAtPath(volumeID, d.NodeUtils.GetPodPath(req.GetVolumePath()))
+		}
+	}
+	if err == nil && device == "" {
+		device, err = d.lookupDevice(volumeID, "", 0, "")
+	}
 	if err != nil {
 		logger.Errorf("Error while discovering the device : {%v}", err.Error())
 		return nil, status.Error(codes.Internal, err.Error())
@@ -870,11 +933,6 @@ func (d *NodeService) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandV
 	if err != nil {
 		logger.Errorf("Could not determine if disk {%v} is formatted, error: %v", device, err)
 		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	mountPointToExpand := req.GetStagingTargetPath()
-	if mountPointToExpand == "" {
-		mountPointToExpand = req.GetVolumePath()
 	}
 
 	err = d.NodeUtils.ExpandFilesystem(device, mountPointToExpand, existingFormat)

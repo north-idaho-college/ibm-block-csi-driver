@@ -38,6 +38,13 @@ These are the capabilities the driver explicitly reports to Kubernetes during th
 The protocols supported by the driver (iSCSI, FC, NVMe) are defined in the configuration and implemented via the storage mediators:
 - Connectivity protocols - iscsi, fc, nvme_over_fc, and (addition in this patch) nvme_over_roce
 
+For iSCSI data volumes with a `02000000` reference followed by a 32-hex WWN,
+the node looks for the exact multipath WWID (`3` followed by that WWN) and
+verifies the device WWN with SCSI inquiry. Existing PV handles retain the
+array reference; no volume handle migration or controller change is required.
+If the map or mounted device has a conflicting identity, the node returns an
+error rather than mounting, resizing, or removing it.
+
 If you use this driver, desire additional features already implemented in upstream driver and can assist with debugging (or development), create a feature request in Issues or ping me on X.
 
 ## Build Instructions

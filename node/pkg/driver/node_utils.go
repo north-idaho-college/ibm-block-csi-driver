@@ -77,6 +77,7 @@ const (
 
 type NodeUtilsInterface interface {
 	GetVolumeUuid(volumeId string) string
+	GetMountedDevice(podPath string) (string, error)
 	ReadNvmeNqn() (string, error)
 	IsNativeNVMeMultipathEnabled() (bool, error)
 	DevicesAreNvme(device string) (NvmeType, error)
@@ -682,6 +683,26 @@ func (n NodeUtils) IsBlock(devicePath string) (bool, error) {
 		return false, err
 	}
 	return (stat.Mode & unix.S_IFMT) == unix.S_IFBLK, nil
+}
+
+// Resolve by kernel device number, not the mount source (which may be an alias).
+func (n NodeUtils) GetMountedDevice(podPath string) (string, error) {
+	var stat unix.Stat_t
+	if err := unix.Stat(podPath, &stat); err != nil {
+		return "", err
+	}
+	dev := uint64(stat.Rdev)
+	if stat.Mode&unix.S_IFMT != unix.S_IFBLK {
+		if notMounted, err := n.IsNotMountPoint(podPath); err != nil || notMounted {
+			return "", err
+		}
+		dev = uint64(stat.Dev)
+	}
+	link, err := n.Executer.OsReadlink(fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(dev), unix.Minor(dev)))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join("/dev", filepath.Base(link)), nil
 }
 
 func (d NodeUtils) GetFileSystemVolumeStats(path string) (VolumeStatistics, error) {

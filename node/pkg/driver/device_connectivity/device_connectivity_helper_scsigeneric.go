@@ -44,6 +44,8 @@ type OsDeviceConnectivityHelperScsiGenericInterface interface {
 	RescanDevicesGetHostIds(lunId int, arrayIdentifiers []string) (map[int]bool, error)
 	RescanDevices(lunId int, arrayIdentifiers []string, hostIDs map[int]bool) error
 	GetMpathDevice(volumeId string) (string, error)
+	GetSantricityMpathDevice(volumeRef string, transportUnknown bool) (string, error)
+	VerifySantricityMount(volumeRef, device string) error
 	FlushMultipathDevice(mpathDevice string) error
 	RemovePhysicalDevice(sysDevices []string) error
 	RemoveGhostDevice(lun int) error
@@ -283,9 +285,7 @@ func isNvmeDevice(dmPath string, executer executer.ExecuterInterface) bool {
 	return result
 }
 
-func (r OsDeviceConnectivityHelperScsiGeneric) GetMpathDevice(volumeId string) (string, error) {
-	logger.Infof("GetMpathDevice: Searching multipath devices for volume : [%s] ", volumeId)
-
+func (r OsDeviceConnectivityHelperScsiGeneric) nativeNVMeDevice(volumeId string) string {
 	// Quick check for native NVMe devices to avoid 5-second DM multipath timeouts
 	uniqueId := volumeId
 	if len(volumeId) > 8 && (strings.HasPrefix(volumeId, "02000000") || strings.HasPrefix(volumeId, "03000000")) {
@@ -299,12 +299,19 @@ func (r OsDeviceConnectivityHelperScsiGeneric) GetMpathDevice(volumeId string) (
 				if strings.Contains(wwid, lUnique) || strings.Contains(lUnique, wwid) {
 					devicePath := filepath.Join("/dev", filepath.Base(f))
 					logger.Infof("GetMpathDevice: Found native NVMe device %s for volume %s, bypassing multipath search", devicePath, volumeId)
-					return devicePath, nil
+					return devicePath
 				}
 			}
 		}
 	}
+	return ""
+}
 
+func (r OsDeviceConnectivityHelperScsiGeneric) GetMpathDevice(volumeId string) (string, error) {
+	logger.Infof("GetMpathDevice: Searching multipath devices for volume : [%s] ", volumeId)
+	if dev := r.nativeNVMeDevice(volumeId); dev != "" {
+		return dev, nil
+	}
 	volumeIdVariations := r.Helper.GetVolumeIdVariations(volumeId)
 	dmPath, _ := r.Helper.GetDmsPath(volumeIdVariations)
 
@@ -891,6 +898,18 @@ func convertScsiIdToNguid(scsiId string) string {
 
 func (o GetDmsPathHelperGeneric) WaitForDmToExist(volumeIdVariations []string, maxRetries int, intervalSeconds int,
 	multipathdCommandFormatArgs []string) (string, error) {
+	return o.waitForMaps(volumeIdVariations[0], maxRetries, intervalSeconds, multipathdCommandFormatArgs, func(dms string) (bool, error) {
+		for _, variation := range volumeIdVariations {
+			if strings.Contains(strings.ToLower(dms), strings.ToLower(variation)) {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
+func (o GetDmsPathHelperGeneric) waitForMaps(id string, maxRetries, intervalSeconds int, multipathdCommandFormatArgs []string,
+	match func(string) (bool, error)) (string, error) {
 	formatTemplate := strings.Join(multipathdCommandFormatArgs, mpathdSeparator)
 	args := []string{"show", "maps", "raw", "format", formatTemplate}
 	logger.Debugf("Waiting for dm to exist")
@@ -900,18 +919,15 @@ func (o GetDmsPathHelperGeneric) WaitForDmToExist(volumeIdVariations []string, m
 			return "", err
 		}
 		dms := string(out)
-		for _, volumeIdVariation := range volumeIdVariations {
-			// Check if volumeIdVariation is in dms, or if ANY part of dms is in volumeIdVariation
-			// To handle SANtricity volumeRef vs host WWID discrepancies
-			if strings.Contains(strings.ToLower(dms), strings.ToLower(volumeIdVariation)) {
-				return dms, nil
-			}
-			// More granular check might be needed if dms is a multi-line output
+		if found, err := match(dms); err != nil {
+			return "", err
+		} else if found {
+			return dms, nil
 		}
 
 		time.Sleep(time.Second * time.Duration(intervalSeconds))
 	}
-	return "", &MultipathDeviceNotFoundForVolumeError{volumeIdVariations[0]}
+	return "", &MultipathDeviceNotFoundForVolumeError{id}
 }
 
 func (o GetDmsPathHelperGeneric) ExtractDmFieldValues(dmFilterValues []string, mpathdOutput string) map[string]bool {

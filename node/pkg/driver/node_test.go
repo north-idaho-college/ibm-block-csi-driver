@@ -84,6 +84,176 @@ func newTestNodeServiceStaging(nodeUtils driver.NodeUtilsInterface,
 	}
 }
 
+func TestSANtricityDeviceLifecycle(t *testing.T) {
+	const wwn = "600ABCDEF0123456789ABCDEF0123456"
+	const ref = "02000000" + wwn
+	const handle = "SANtricity:" + ref + ";" + ref
+	const stagingPath = "/staging/test"
+	const dm = "dm-42"
+	const dev = "/dev/" + dm
+	const lun = 5
+	paths := []string{"sdb", "sdc"}
+
+	for _, operation := range []string{"stage", "publish", "publish mismatch", "unstage", "expand", "stats"} {
+		t.Run(operation, func(t *testing.T) {
+			ctl := gomock.NewController(t)
+			utils := mocks.NewMockNodeUtilsInterface(ctl)
+			transport := mocks.NewMockOsDeviceConnectivityInterface(ctl)
+			helper := mocks.NewMockOsDeviceConnectivityHelperScsiGenericInterface(ctl)
+			exec := mocks.NewMockExecuterInterface(ctl)
+			mounter := mocks.NewMockNodeMounter(ctl)
+			node := newTestNodeServiceStaging(utils, transport, helper, mounter)
+
+			realUtils := driver.NodeUtils{ConfigYaml: ConfigYaml}
+			utils.EXPECT().GetVolumeUuid(handle).DoAndReturn(realUtils.GetVolumeUuid)
+			resolver := device_connectivity.NewOsDeviceConnectivityHelperScsiGeneric(exec, false)
+			wwid := "3" + strings.ToLower(wwn)
+			switch operation {
+			case "unstage", "expand", "stats":
+				utils.EXPECT().GetMountedDevice(stagingPath).Return(dev, nil)
+				helper.EXPECT().VerifySantricityMount(ref, dev).DoAndReturn(resolver.VerifySantricityMount)
+				exec.EXPECT().IoutilReadFile("/sys/block/"+dm+"/dm/uuid").Return([]byte("mpath-"+wwid+"\n"), nil)
+			default:
+				helper.EXPECT().GetSantricityMpathDevice(ref, false).DoAndReturn(resolver.GetSantricityMpathDevice)
+				maps := wwid + "0,dm-40\n" + wwid + "," + dm + "\n"
+				exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutMultipathdCmd, "multipathd",
+					[]string{"show", "maps", "raw", "format", "%w,%d"}).Return([]byte(maps), nil)
+			}
+			if operation == "unstage" || operation == "expand" {
+				utils.EXPECT().DevicesAreNvme(dm).Return(driver.NotNVMe, nil)
+				utils.EXPECT().GetSysDevicesFromMpath(dm).Return(paths, nil)
+			}
+			inquiry := wwn
+			if operation == "publish mismatch" {
+				inquiry = wwn[:31] + "7"
+			}
+			exec.EXPECT().IsExecutable("sg_inq").Return(nil)
+			exec.EXPECT().ExecuteWithTimeout(device_connectivity.TimeOutSgInqCmd, "sg_inq",
+				[]string{"-p", "0x83", dev}).Return([]byte("Vendor Specific Identifier Extension:\n[0x"+inquiry+"]\n"), nil)
+
+			ctx := context.Background()
+			var err error
+			capability := &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+				AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}
+			switch operation {
+			case "stage":
+				pub := map[string]string{"target": "192.0.2.1"}
+				targets := map[string][]string{"target": {"192.0.2.1"}}
+				utils.EXPECT().GetPodPath(stagingPath).Return(stagingPath)
+				utils.EXPECT().IsPathExists(stagingPath).Return(true)
+				utils.EXPECT().GetInfoFromPublishContext(pub).Return(ConfigYaml.Connectivity_type.Iscsi, lun, "", targets, nil).Times(2)
+				utils.EXPECT().GetArrayInitiators(targets).Return([]string{"target"})
+				transport.EXPECT().EnsureLogin(targets)
+				helper.EXPECT().RemoveGhostDevice(lun).Return(nil).Times(2)
+				transport.EXPECT().RescanDevices(lun, []string{"target"}).Return(nil)
+				_, err = node.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{
+					VolumeId: handle, StagingTargetPath: stagingPath, PublishContext: pub, VolumeCapability: capability,
+				})
+			case "publish", "publish mismatch":
+				pub := map[string]string{"transport": "iscsi"}
+				utils.EXPECT().GetPodPath("/target").Return("/target").MinTimes(1)
+				utils.EXPECT().IsPathExists("/target").Return(true)
+				utils.EXPECT().IsNotMountPoint("/target").Return(true, nil)
+				utils.EXPECT().GetInfoFromPublishContext(pub).Return(ConfigYaml.Connectivity_type.Iscsi, lun, "", nil, nil)
+				if operation == "publish" {
+					mounter.EXPECT().Mount(dev, "/target", "", []string{"bind"}).Return(nil)
+				}
+				_, err = node.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
+					VolumeId: handle, StagingTargetPath: stagingPath, TargetPath: "/target", PublishContext: pub, VolumeCapability: capability,
+				})
+				if operation == "publish mismatch" {
+					assertError(t, err, codes.Internal)
+					return
+				}
+			case "unstage":
+				utils.EXPECT().GetPodPath(stagingPath).Return(stagingPath)
+				utils.EXPECT().IsNotMountPoint(stagingPath).Return(false, nil)
+				gomock.InOrder(mounter.EXPECT().Unmount(stagingPath), helper.EXPECT().FlushMultipathDevice(dm), helper.EXPECT().RemovePhysicalDevice(paths))
+				utils.EXPECT().StageInfoFileIsExist(path.Join(stagingPath, driver.StageInfoFilename)).Return(false)
+				_, err = node.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: handle, StagingTargetPath: stagingPath})
+			case "expand":
+				utils.EXPECT().GetPodPath(stagingPath).Return(stagingPath)
+				utils.EXPECT().RescanPhysicalDevices(paths).Return(nil)
+				utils.EXPECT().ExpandMpathDevice(dm).Return(nil)
+				mounter.EXPECT().GetDiskFormat(dev).Return("xfs", nil)
+				utils.EXPECT().ExpandFilesystem(dev, stagingPath, "xfs").Return(nil)
+				_, err = node.NodeExpandVolume(ctx, &csi.NodeExpandVolumeRequest{VolumeId: handle, VolumePath: stagingPath})
+			case "stats":
+				utils.EXPECT().GetPodPath(stagingPath).Return(stagingPath)
+				utils.EXPECT().IsPathExists(stagingPath).Return(true)
+				utils.EXPECT().IsBlock(stagingPath).Return(false, nil)
+				utils.EXPECT().GetFileSystemVolumeStats(stagingPath).Return(driver.VolumeStatistics{}, nil)
+				_, err = node.NodeGetVolumeStats(ctx, &csi.NodeGetVolumeStatsRequest{VolumeId: handle, VolumePath: stagingPath})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSANtricityUnstageMissingMap(t *testing.T) {
+	const ref = "02000000600abcdef0123456789abcdef0123456"
+	for _, tc := range []struct {
+		name       string
+		handle     string
+		notMounted bool
+		want       codes.Code
+	}{
+		{"mounted", "SANtricity:" + ref + ";" + ref, false, codes.Internal},
+		{"already gone", "SANtricity:" + ref + ";" + ref, true, codes.OK},
+		{"different array", "DS8K:" + ref + ";" + ref, true, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := gomock.NewController(t)
+			utils := mocks.NewMockNodeUtilsInterface(ctl)
+			helper := mocks.NewMockOsDeviceConnectivityHelperScsiGenericInterface(ctl)
+			node := newTestNodeService(utils, helper, nil)
+			utils.EXPECT().GetPodPath("/stage").Return("/stage")
+			utils.EXPECT().IsNotMountPoint("/stage").Return(tc.notMounted, nil)
+			missing := &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref}
+			if !tc.notMounted {
+				utils.EXPECT().GetMountedDevice("/stage").Return("", missing)
+			} else {
+				utils.EXPECT().GetVolumeUuid(tc.handle).Return(ref)
+				if tc.name == "different array" {
+					helper.EXPECT().GetMpathDevice(ref).Return("", missing)
+				} else {
+					helper.EXPECT().GetSantricityMpathDevice(ref, true).Return("", missing)
+				}
+			}
+			_, err := node.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{VolumeId: tc.handle, StagingTargetPath: "/stage"})
+			if status.Code(err) != tc.want {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSANtricityUnstageMountedNative(t *testing.T) {
+	const ref = "03000000600abcdef0123456789abcdef0123456"
+	ctl := gomock.NewController(t)
+	utils := mocks.NewMockNodeUtilsInterface(ctl)
+	mounter := mocks.NewMockNodeMounter(ctl)
+	helper := mocks.NewMockOsDeviceConnectivityHelperScsiGenericInterface(ctl)
+	node := newTestNodeService(utils, helper, mounter)
+	req := &csi.NodeUnstageVolumeRequest{VolumeId: "SANtricity:" + ref + ";" + ref, StagingTargetPath: "/stage"}
+	utils.EXPECT().GetPodPath("/stage").Return("/stage").Times(2)
+	utils.EXPECT().IsNotMountPoint("/stage").Return(false, nil)
+	utils.EXPECT().GetMountedDevice("/stage").Return("/dev/nvme0n1", nil)
+	mounter.EXPECT().Unmount("/stage")
+	utils.EXPECT().StageInfoFileIsExist(path.Join("/stage", driver.StageInfoFilename)).Return(false)
+	if _, err := node.NodeUnstageVolume(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	utils.EXPECT().IsNotMountPoint("/stage").Return(true, nil)
+	utils.EXPECT().GetVolumeUuid(req.VolumeId).Return(ref)
+	helper.EXPECT().GetSantricityMpathDevice(ref, true).Return("", &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref})
+	if _, err := node.NodeUnstageVolume(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNodeStageVolume(t *testing.T) {
 	dummyError := errors.New("Dummy error")
 	conType := ConfigYaml.Connectivity_type.Iscsi

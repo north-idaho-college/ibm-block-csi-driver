@@ -32,6 +32,7 @@ import (
 	driver "github.com/ibm/ibm-block-csi-driver/node/pkg/driver"
 	"github.com/ibm/ibm-block-csi-driver/node/pkg/driver/device_connectivity"
 	executer "github.com/ibm/ibm-block-csi-driver/node/pkg/driver/executer"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -303,6 +304,28 @@ func TestParseIscsiInitiators(t *testing.T) {
 		})
 	}
 
+}
+
+func TestGetMountedDevice(t *testing.T) {
+	dir := os.TempDir()
+	var stat unix.Stat_t
+	if err := unix.Stat(dir, &stat); err != nil {
+		t.Fatal(err)
+	}
+	dev := uint64(stat.Dev)
+	ctrl := gomock.NewController(t)
+	exec := mocks.NewMockExecuterInterface(ctrl)
+	mounter := mocks.NewMockNodeMounter(ctrl)
+	utils := driver.NewNodeUtils(exec, mounter, ConfigYaml, nil)
+	mounter.EXPECT().IsMountPoint(dir).Return(true, nil)
+	exec.EXPECT().OsReadlink(fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(dev), unix.Minor(dev))).Return("../../devices/virtual/block/dm-3", nil)
+	if path, err := utils.GetMountedDevice(dir); path != "/dev/dm-3" || err != nil {
+		t.Fatalf("mounted: %q, %v", path, err)
+	}
+	mounter.EXPECT().IsMountPoint(dir).Return(false, nil)
+	if path, err := utils.GetMountedDevice(dir); path != "" || err != nil {
+		t.Fatalf("not mounted: %q, %v", path, err)
+	}
 }
 
 func TestGetVolumeUuid(t *testing.T) {
