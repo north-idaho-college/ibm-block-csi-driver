@@ -247,6 +247,9 @@ func TestSANtricityUnstageMissingStagingPath(t *testing.T) {
 	const target = "/var/lib/kubelet/plugins/kubernetes.io/csi/example.csi.test/pool 1/globalmount"
 	const rootRow = "20 1 8:1 / / rw - ext4 /dev/root rw\n"
 	mountRow := func(p string) string { return "21 20 253:7 / " + p + " rw - xfs /dev/dm-7 rw\n" }
+	nsRow := func(root, point string) string {
+		return "31 20 0:4 " + root + " " + point + " rw shared:7 - nsfs nsfs rw\n"
+	}
 	escaped := strings.ReplaceAll(target, " ", `\040`)
 	missing := &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref}
 	for _, tc := range []struct {
@@ -255,8 +258,15 @@ func TestSANtricityUnstageMissingStagingPath(t *testing.T) {
 		device    string
 		lookupErr error
 		want      codes.Code
+		wantText  string
 	}{
 		{name: "both absent", rows: rootRow + mountRow(escaped+"-unrelated"), lookupErr: missing, want: codes.OK},
+		{name: "unrelated UTS namespace", rows: rootRow + nsRow("uts:[12345]", "/run/utsns/example"), lookupErr: missing, want: codes.OK},
+		{name: "network namespace at target", rows: rootRow + nsRow("net:[23456]", escaped), want: codes.Internal, wantText: "still exists at or below staging path"},
+		{name: "IPC namespace below target", rows: rootRow + nsRow("ipc:[34567]", escaped+"/ns"), want: codes.Internal, wantText: "still exists at or below staging path"},
+		{name: "malformed namespace root", rows: rootRow + nsRow("uts:[broken]", "/elsewhere"), want: codes.Internal},
+		{name: "relative namespace mountpoint", rows: rootRow + nsRow("net:[23456]", "relative"), want: codes.Internal},
+		{name: "namespace root on another filesystem", rows: rootRow + "21 20 8:2 uts:[12345] /elsewhere rw - ext4 /dev/example rw\n", want: codes.Internal},
 		{name: "surviving bind", rows: rootRow + mountRow(escaped), want: codes.Internal},
 		{name: "deleted mountpoint", rows: rootRow + mountRow(escaped+`\040(deleted)`), want: codes.Internal},
 		{name: "surviving submount", rows: rootRow + mountRow(escaped+"/child"), want: codes.Internal},
@@ -333,6 +343,9 @@ func TestSANtricityUnstageMissingStagingPath(t *testing.T) {
 			_, err := node.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{VolumeId: handle, StagingTargetPath: target})
 			if status.Code(err) != tc.want {
 				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+			if tc.wantText != "" && !strings.Contains(status.Convert(err).Message(), tc.wantText) {
+				t.Fatalf("got %v, want %q", err, tc.wantText)
 			}
 		})
 	}

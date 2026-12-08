@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,7 @@ var (
 	getOpts          = metav1.GetOptions{}
 	patchOpts        = metav1.PatchOptions{}
 	topologyPrefixes = [...]string{"topology.santricity.block.csi.ibm.com"}
+	nsfsRoot         = regexp.MustCompile(`^[a-z][a-z0-9_]*:\[[0-9]+\]$`)
 )
 
 type NvmeType string
@@ -618,7 +620,9 @@ func requireAbsentHostStagingPath(host, target string) error {
 	hasRoot := false
 	seen := make(map[int]bool, len(mounts))
 	for _, m := range mounts {
-		if !path.IsAbs(m.MountPoint) || !path.IsAbs(m.Root) || m.ID <= 0 || seen[m.ID] {
+		// nsfs prints its root as type:[inode]; its mountpoint is still a host path.
+		validRoot := path.IsAbs(m.Root) || (m.FsType == "nsfs" && nsfsRoot.MatchString(m.Root))
+		if !path.IsAbs(m.MountPoint) || !validRoot || m.ID <= 0 || seen[m.ID] {
 			return fmt.Errorf("invalid host mount record %d at %q", m.ID, m.MountPoint)
 		}
 		seen[m.ID] = true
