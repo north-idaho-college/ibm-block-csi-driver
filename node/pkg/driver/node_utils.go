@@ -571,6 +571,69 @@ func (n NodeUtils) IsNotMountPoint(file string) (bool, error) {
 	return mount.IsNotMountPoint(n.mounter, file)
 }
 
+// Inspect the host init process's root and mount namespace, not the plugin's
+// /proc/self/mountinfo. Mountpoints in that table do not carry the /host prefix.
+func requireAbsentHostStagingPath(host, target string) error {
+	if !path.IsAbs(target) || path.Clean(target) != target || target == "/" {
+		return fmt.Errorf("invalid host staging path %q", target)
+	}
+	hostPID1 := path.Join(host, "proc/1")
+	root, err := os.OpenRoot(path.Join(hostPID1, "root"))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	hostInfo, err := os.Stat(host)
+	if err != nil {
+		return err
+	}
+	initRoot, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(hostInfo, initRoot) {
+		return fmt.Errorf("host proc/1/root does not match %s", host)
+	}
+	prefix := ""
+	for _, part := range strings.Split(target[1:], "/") {
+		prefix = path.Join(prefix, part)
+		info, err := root.Lstat(prefix)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		// The host mount table uses the resolved spelling, not a symlink.
+		if !info.IsDir() || prefix == target[1:] {
+			return fmt.Errorf("expected absent staging path %s, found %s", target, prefix)
+		}
+	}
+	mounts, err := mount.ParseMountInfo(path.Join(hostPID1, "mountinfo"))
+	if err != nil {
+		return fmt.Errorf("cannot read host mount inventory: %w", err)
+	}
+	// ParseMountInfo leaves kernel pathname escapes intact.
+	escaped := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`).Replace(target)
+	hasRoot := false
+	seen := make(map[int]bool, len(mounts))
+	for _, m := range mounts {
+		if !path.IsAbs(m.MountPoint) || !path.IsAbs(m.Root) || m.ID <= 0 || seen[m.ID] {
+			return fmt.Errorf("invalid host mount record %d at %q", m.ID, m.MountPoint)
+		}
+		seen[m.ID] = true
+		hasRoot = hasRoot || m.MountPoint == "/"
+		point := strings.TrimSuffix(m.MountPoint, `\040(deleted)`)
+		if point == escaped || strings.HasPrefix(point, escaped+"/") {
+			return fmt.Errorf("host mount %s still exists at or below staging path %s", m.MountPoint, target)
+		}
+	}
+	if !hasRoot {
+		return fmt.Errorf("host mount inventory does not include the root mount")
+	}
+	return nil
+}
+
 // To some files/dirs pod cannot access using its real path. It has to use a different path which is <prefix>/<path>.
 // E.g. in order to access /etc/test.txt pod has to use /host/etc/test.txt
 func (n NodeUtils) GetPodPath(origPath string) string {

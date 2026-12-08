@@ -18,7 +18,9 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"reflect"
 	"strings"
@@ -366,6 +368,13 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	stagingPathWithHostPrefix := d.NodeUtils.GetPodPath(stagingTargetPath)
 	logger.Debugf("Check if staging path {%s} is mounted", stagingPathWithHostPrefix)
 	isNotMounted, err := d.NodeUtils.IsNotMountPoint(stagingPathWithHostPrefix)
+	missingStage := errors.Is(err, fs.ErrNotExist) && d.isSANtricityVolume(volumeID)
+	lookupMode := device_connectivity.SANtricityUnstage
+	if missingStage {
+		err = requireAbsentHostStagingPath(d.NodeUtils.GetPodPath("/"), stagingTargetPath)
+		isNotMounted = true
+		lookupMode = device_connectivity.SANtricityConfirmAbsent
+	}
 	if err != nil {
 		logger.Warningf("Failed to check if (%s), is mounted", stagingPathWithHostPrefix)
 		return nil, status.Error(codes.Internal, err.Error())
@@ -393,7 +402,7 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	}
 
 	if mpathDevice == "" {
-		mpathDevice, err = d.lookupUnpublishedDevice(volumeID, device_connectivity.SANtricityUnstage)
+		mpathDevice, err = d.lookupUnpublishedDevice(volumeID, lookupMode)
 	}
 	if err != nil {
 		switch err.(type) {
@@ -403,6 +412,11 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 			logger.Errorf("Error while discovering the device : {%v}", err.Error())
 			return nil, status.Error(codes.Internal, err.Error())
 		}
+	}
+	if missingStage {
+		// With no staging path, a visible device may belong to another mount.
+		// Only the checked not-found result above authorizes success.
+		return nil, status.Errorf(codes.FailedPrecondition, "Staging path %s is absent but device %s is still visible", stagingTargetPath, mpathDevice)
 	}
 	logger.Debugf("Discovered device : {%v}", mpathDevice)
 

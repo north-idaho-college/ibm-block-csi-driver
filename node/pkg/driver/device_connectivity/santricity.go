@@ -22,6 +22,7 @@ const (
 	SANtricityAttach SANtricityLookupMode = iota // explicit iSCSI stage or raw publish
 	SANtricityExpand
 	SANtricityUnstage
+	SANtricityConfirmAbsent // unstage with no staging path or transport metadata
 )
 
 type santricityIDs struct {
@@ -90,25 +91,26 @@ func (r OsDeviceConnectivityHelperScsiGeneric) GetSantricityMpathDevice(ref stri
 			return "", err
 		}
 		if device != "" {
-			if err := r.requireNoSysfsID(ids, device); err != nil {
+			if err := r.requireNoSysfsID(ids, device, false); err != nil {
 				return "", fmt.Errorf("cannot select native NVMe device %s: %w", device, err)
 			}
 			return device, nil
 		}
 	}
 	retries, interval := WaitForMpathRetries, WaitForMpathWaitIntervalSec
-	if mode == SANtricityUnstage {
+	unstage := mode == SANtricityUnstage || mode == SANtricityConfirmAbsent
+	if unstage {
 		retries, interval = 1, 0
 	}
 	dev, err := r.findSantricityMap(ids, retries, interval, "")
-	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing && mode != SANtricityUnstage {
+	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing && !unstage {
 		if err := r.Helper.ReloadMultipath(); err != nil {
 			return "", err
 		}
 		dev, err = r.findSantricityMap(ids, retries, interval, "")
 	}
 	if _, missing := err.(*MultipathDeviceNotFoundForVolumeError); missing && mode != SANtricityAttach {
-		if err := r.requireNoSysfsID(ids, ""); err != nil {
+		if err := r.requireNoSysfsID(ids, "", mode == SANtricityConfirmAbsent); err != nil {
 			return "", err
 		}
 	}
@@ -197,7 +199,7 @@ func (r OsDeviceConnectivityHelperScsiGeneric) hasMultipathHolder(name string) (
 
 // Glob silently ignores directory traversal errors; an unreadable inventory
 // is not evidence that the volume is gone.
-func (r OsDeviceConnectivityHelperScsiGeneric) requireNoSysfsID(ids santricityIDs, selectedNative string) error {
+func (r OsDeviceConnectivityHelperScsiGeneric) requireNoSysfsID(ids santricityIDs, selectedNative string, missingStage bool) error {
 	entries, err := r.Executer.IoutilReadDir("/sys/block")
 	if err != nil {
 		return err
@@ -214,15 +216,29 @@ func (r OsDeviceConnectivityHelperScsiGeneric) requireNoSysfsID(ids santricityID
 		default:
 			continue
 		}
-		file := filepath.Join("/sys/block", entry.Name(), attr)
+		dir := filepath.Join("/sys/block", entry.Name())
+		file := filepath.Join(dir, attr)
 		value, err := r.Executer.IoutilReadFile(file)
 		if sysfsGone(err) {
-			continue
+			// A vanished attribute is not necessarily a vanished device.
+			if _, dirErr := r.Executer.IoutilReadDir(dir); sysfsGone(dirErr) {
+				continue
+			} else if dirErr != nil {
+				return dirErr
+			}
 		}
 		if err != nil {
 			return err
 		}
 		id := normalizedID(string(value))
+		if id == "" && (attr != "dm/uuid" || missingStage) {
+			return fmt.Errorf("empty device identity at %s", file)
+		}
+		if missingStage && attr == "wwid" {
+			// NVMe stage can select by serial/LUN or namespace ID without a
+			// matching WWID. Neither selector is in the unstage request.
+			return fmt.Errorf("cannot exclude NVMe namespace %s without staging metadata", entry.Name())
+		}
 		if attr == "dm/uuid" {
 			wwid, ok := strings.CutPrefix(id, "mpath-")
 			if !ok {
@@ -260,7 +276,12 @@ func (r OsDeviceConnectivityHelperScsiGeneric) VerifySantricityMount(ref, device
 }
 
 func (ids santricityIDs) mapFromRows(output string) (device, wwid string, err error) {
-	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+	output = strings.TrimSpace(output)
+	// multipathd can acknowledge an empty raw listing with a standalone "ok".
+	if output == "ok" {
+		return "", "", nil
+	}
+	for _, line := range strings.Split(output, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -378,5 +399,5 @@ func (r OsDeviceConnectivityHelperScsiGeneric) UnstageSantricityMap(ref, dev str
 	}); err != nil {
 		return err
 	}
-	return r.requireNoSysfsID(ids, "")
+	return r.requireNoSysfsID(ids, "", false)
 }

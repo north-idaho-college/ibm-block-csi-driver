@@ -115,15 +115,26 @@ func TestSANtricityMapLookup(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		rows        string
+		nextPoll    string
 		afterReload string
 		wantDevice  string
 		wantMissing bool
+		commandErr  error
 	}{
 		{name: "uppercase map", rows: strings.ToUpper(wwid) + ",dm-3", wantDevice: dm},
+		{name: "ACK then verified map", rows: "  ok\n", nextPoll: wwid + ",dm-3", wantDevice: dm},
+		{name: "persistent ACK", rows: "ok\n", wantMissing: true},
 		{name: "appears after reload", rows: wwid + "0,dm-5", afterReload: wwid + ",dm-3", wantDevice: dm},
 		{name: "partial or longer WWID", rows: wwid[1:] + ",dm-3\n" + wwid + "0,dm-4", wantMissing: true},
 		{name: "ambiguous", rows: wwid + ",dm-3\n" + wwid + ",dm-4"},
 		{name: "malformed output", rows: "multipathd unavailable"},
+		{name: "ACK mixed with row", rows: "ok\n" + wwid + ",dm-3"},
+		{name: "row mixed with ACK", rows: wwid + ",dm-3\nok"},
+		{name: "uppercase ACK", rows: "OK"},
+		{name: "longer token", rows: "okay"},
+		{name: "daemon failure", rows: "fail"},
+		{name: "daemon timeout", rows: "timeout"},
+		{name: "unsuccessful command with ACK", rows: "ok", commandErr: errors.New("command failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -131,7 +142,10 @@ func TestSANtricityMapLookup(t *testing.T) {
 				exec := mocks.NewMockExecuterInterface(ctrl)
 				helper := mocks.NewMockOsDeviceConnectivityHelperInterface(ctrl)
 				r := NewOsDeviceConnectivityHelperScsiGenericForTest(exec, helper, nil)
-				first := expectMapQuery(exec, tc.rows)
+				first := expectMapQuery(exec, tc.rows).Return([]byte(tc.rows), tc.commandErr)
+				if tc.nextPoll != "" {
+					expectMapQuery(exec, tc.nextPoll).After(first)
+				}
 				if tc.afterReload != "" || tc.wantMissing {
 					retries := device_connectivity.WaitForMpathRetries
 					reload := helper.EXPECT().ReloadMultipath().Return(nil).After(first.Times(retries))
@@ -171,6 +185,8 @@ func TestSANtricityMountIdentity(t *testing.T) {
 		pathRows    string
 	}{
 		{name: "wrong map", rows: wwid + ",dm-4"},
+		{name: "ACK cannot verify a mounted map", rows: "ok\n"},
+		{name: "path ACK cannot verify readiness", rows: wwid + ",dm-3", uuid: "mpath-" + wwid, checkSlaves: true, lastWWID: "naa." + santricityWWN, pathRows: "ok\n"},
 		{name: "failed paths only", rows: wwid + ",dm-3", uuid: "mpath-" + wwid, checkSlaves: true, lastWWID: "naa." + santricityWWN,
 			pathRows: wwid + ",sdb,failed,ready\n" + wwid + ",sdc,active,faulty\n" + wwid + ",sdz,active,ready"},
 		{name: "ghost paths only", rows: wwid + ",dm-3", uuid: "mpath-" + wwid, checkSlaves: true, lastWWID: "naa." + santricityWWN, pathRows: wwid + ",sdb,active,ghost"},
@@ -308,16 +324,23 @@ func TestSANtricityCleanupMembership(t *testing.T) {
 
 func TestSANtricitySinglePassUnstage(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		firstErr   error
-		orphan     bool
-		wantAbsent bool
-		listErr    error
+		name         string
+		firstErr     error
+		stillPresent bool
+		orphan       bool
+		survivingMap bool
+		missingStage bool
+		wantAbsent   bool
+		listErr      error
 	}{
 		{name: "fully detached", wantAbsent: true},
+		{name: "fully detached without staging directory", wantAbsent: true, missingStage: true},
 		{name: "vanished path", firstErr: os.ErrNotExist, wantAbsent: true},
 		{name: "detached kernfs entry", firstErr: syscall.ENODEV, wantAbsent: true},
 		{name: "orphan after vanished path", firstErr: syscall.ENODEV, orphan: true},
+		{name: "map absent from daemon but still in sysfs", survivingMap: true},
+		{name: "attribute vanished but path still present", firstErr: os.ErrNotExist, stillPresent: true, missingStage: true},
+		{name: "empty WWID on surviving path", stillPresent: true},
 		{name: "unreadable identity", firstErr: os.ErrPermission},
 		{name: "unreadable inventory", listErr: os.ErrPermission},
 	} {
@@ -326,26 +349,65 @@ func TestSANtricitySinglePassUnstage(t *testing.T) {
 				exec := mocks.NewMockExecuterInterface(gomock.NewController(t))
 				r := device_connectivity.NewOsDeviceConnectivityHelperScsiGeneric(exec, false)
 				exec.EXPECT().IoutilReadDir("/sys/block").Return(nil, nil)
-				expectMapQuery(exec, "") // No second query or reload is permitted.
+				expectMapQuery(exec, "ok\n") // No second query or reload is permitted.
 				var names []string
-				if tc.firstErr != nil {
+				if tc.firstErr != nil || tc.stillPresent {
 					names = append(names, "sdb")
 					const file = "/sys/block/sdb/device/wwid"
-					exec.EXPECT().IoutilReadFile(file).Return(nil, &os.PathError{Op: "read", Path: file, Err: tc.firstErr})
+					var err error
+					if tc.firstErr != nil {
+						err = &os.PathError{Op: "read", Path: file, Err: tc.firstErr}
+					}
+					exec.EXPECT().IoutilReadFile(file).Return(nil, err)
+					if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
+						var dirErr error
+						if !tc.stillPresent {
+							dirErr = os.ErrNotExist
+						}
+						exec.EXPECT().IoutilReadDir("/sys/block/sdb").Return(nil, dirErr)
+					}
 				}
 				if tc.orphan {
 					names = append(names, "sdc")
 					exec.EXPECT().IoutilReadFile("/sys/block/sdc/device/wwid").Return([]byte("naa."+santricityWWN), nil)
 				}
+				if tc.survivingMap {
+					names = append(names, "dm-3")
+					exec.EXPECT().IoutilReadFile("/sys/block/dm-3/dm/uuid").Return([]byte("mpath-3"+santricityWWN), nil)
+				}
 				exec.EXPECT().IoutilReadDir("/sys/block").Return(testSlaves(t, names...), tc.listErr)
 				start := time.Now()
-				dev, err := r.GetSantricityMpathDevice("02000000"+santricityWWN, device_connectivity.SANtricityUnstage)
+				mode := device_connectivity.SANtricityUnstage
+				if tc.missingStage {
+					mode = device_connectivity.SANtricityConfirmAbsent
+				}
+				dev, err := r.GetSantricityMpathDevice("02000000"+santricityWWN, mode)
 				var missing *device_connectivity.MultipathDeviceNotFoundForVolumeError
 				if dev != "" || err == nil || errors.As(err, &missing) != tc.wantAbsent || time.Since(start) != 0 {
 					t.Fatalf("got device %q, err %v, elapsed %v", dev, err, time.Since(start))
 				}
 			})
 		})
+	}
+}
+
+func TestSANtricityMissingStageWithSerialSelectedNamespace(t *testing.T) {
+	const byID = "/dev/disk/by-id/nvme-NetApp_E-Series_EXAMPLE_4"
+	const ref = "02000000" + santricityWWN
+	exec := mocks.NewMockExecuterInterface(gomock.NewController(t))
+	exec.EXPECT().FilepathGlob(byID).Return([]string{byID}, nil)
+	nvme := device_connectivity.NewOsDeviceConnectivityNvmeOFc(exec, false, "nvmeofc")
+	if path, err := nvme.GetMpathDevice(ref, 4, "EXAMPLE"); err != nil || path != byID {
+		t.Fatalf("serial/LUN lookup: %q, %v", path, err)
+	}
+	exec.EXPECT().IoutilReadDir("/sys/block").Return(testSlaves(t, "nvme0n1"), nil).Times(2)
+	exec.EXPECT().IoutilReadFile("/sys/block/nvme0n1/wwid").Return([]byte("eui.0000000000000001"), nil).Times(2)
+	expectMapQuery(exec, "ok\n")
+	r := device_connectivity.NewOsDeviceConnectivityHelperScsiGeneric(exec, false)
+	dev, err := r.GetSantricityMpathDevice(ref, device_connectivity.SANtricityConfirmAbsent)
+	var missing *device_connectivity.MultipathDeviceNotFoundForVolumeError
+	if dev != "" || err == nil || errors.As(err, &missing) {
+		t.Fatalf("cannot rule out the serial-selected namespace: %q, %v", dev, err)
 	}
 }
 

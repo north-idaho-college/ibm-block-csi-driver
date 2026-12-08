@@ -47,6 +47,13 @@ no members, unreadable or conflicting identities, or no reported active path
 is an error, not proof of detach. Unstage checks for an absent map once,
 without reloading multipath. Both an absent map and completed SCSI cleanup
 require a sysfs check for surviving map or path identities before success.
+An `ok` reply to the raw map query means no rows for that query, not proof
+of detach. If kubelet has already removed the staging directory, the node
+also checks the host's `/proc/1/root` and `/proc/1/mountinfo` via `/host`.
+It does not remove a still-visible device on this missing-directory path.
+It cannot confirm absence through a symlinked staging path or with a
+surviving NVMe namespace: NVMe stage may have used a serial/LUN or namespace
+ID that is not available in the unstage request.
 Existing PV handles retain the array reference; no
 volume handle migration or controller change is required.
 

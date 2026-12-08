@@ -242,6 +242,102 @@ func TestSANtricityUnstageMissingMap(t *testing.T) {
 	}
 }
 
+func TestSANtricityUnstageMissingStagingPath(t *testing.T) {
+	const ref = "02000000600abcdef0123456789abcdef0123456"
+	const target = "/var/lib/kubelet/plugins/kubernetes.io/csi/example.csi.test/pool 1/globalmount"
+	const rootRow = "20 1 8:1 / / rw - ext4 /dev/root rw\n"
+	mountRow := func(p string) string { return "21 20 253:7 / " + p + " rw - xfs /dev/dm-7 rw\n" }
+	escaped := strings.ReplaceAll(target, " ", `\040`)
+	missing := &device_connectivity.MultipathDeviceNotFoundForVolumeError{VolumeId: ref}
+	for _, tc := range []struct {
+		name      string
+		rows      string
+		device    string
+		lookupErr error
+		want      codes.Code
+	}{
+		{name: "both absent", rows: rootRow + mountRow(escaped+"-unrelated"), lookupErr: missing, want: codes.OK},
+		{name: "surviving bind", rows: rootRow + mountRow(escaped), want: codes.Internal},
+		{name: "deleted mountpoint", rows: rootRow + mountRow(escaped+`\040(deleted)`), want: codes.Internal},
+		{name: "surviving submount", rows: rootRow + mountRow(escaped+"/child"), want: codes.Internal},
+		{name: "malformed inventory", rows: rootRow + "invalid\n", want: codes.Internal},
+		{name: "ambiguous inventory", rows: rootRow + rootRow, want: codes.Internal},
+		{name: "empty inventory", want: codes.Internal},
+		{name: "no root mount", rows: mountRow("/elsewhere"), want: codes.Internal},
+		{name: "missing inventory", want: codes.Internal},
+		{name: "wrong proc root", rows: rootRow, want: codes.Internal},
+		{name: "path exists in host namespace", rows: rootRow, want: codes.Internal},
+		{name: "symlinked ancestor", rows: rootRow + mountRow(strings.Replace(escaped, "/var/", "/alternate/", 1)), want: codes.Internal},
+		{name: "verified map", rows: rootRow, device: "/dev/dm-7", want: codes.FailedPrecondition},
+		{name: "native namespace", rows: rootRow, device: "/dev/nvme0n1", want: codes.FailedPrecondition},
+		{name: "orphan or incomplete sysfs", rows: rootRow, lookupErr: errors.New("cannot establish device absence"), want: codes.Internal},
+		{name: "different array", want: codes.Internal},
+		{name: "permission error", want: codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := gomock.NewController(t)
+			utils := mocks.NewMockNodeUtilsInterface(ctl)
+			helper := mocks.NewMockOsDeviceConnectivityHelperScsiGenericInterface(ctl)
+			node := newTestNodeService(utils, helper, mocks.NewMockNodeMounter(ctl))
+			host := t.TempDir()
+			podPath := filepath.Join(host, target)
+			_, statErr := os.Stat(podPath)
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("want missing staging path, got %v", statErr)
+			}
+			array := "SANtricity"
+			switch tc.name {
+			case "different array":
+				array = "DS8K"
+			case "permission error":
+				statErr = os.ErrPermission
+			default:
+				utils.EXPECT().GetPodPath("/").Return(host)
+				pid1 := filepath.Join(host, "proc/1")
+				if err := os.MkdirAll(pid1, 0755); err != nil {
+					t.Fatal(err)
+				}
+				root := host
+				if tc.name == "wrong proc root" {
+					root = t.TempDir()
+				}
+				if err := os.Symlink(root, filepath.Join(pid1, "root")); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name != "missing inventory" {
+					if err := os.WriteFile(filepath.Join(pid1, "mountinfo"), []byte(tc.rows), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.name == "path exists in host namespace" {
+					if err := os.MkdirAll(podPath, 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.name == "symlinked ancestor" {
+					if err := os.Mkdir(filepath.Join(host, "alternate"), 0755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink("alternate", filepath.Join(host, "var")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			handle := array + ":" + ref + ";" + ref
+			utils.EXPECT().GetPodPath(target).Return(podPath)
+			utils.EXPECT().IsNotMountPoint(podPath).Return(true, fmt.Errorf("mount check: %w", statErr))
+			if tc.device != "" || tc.lookupErr != nil {
+				utils.EXPECT().GetVolumeUuid(handle).Return(ref)
+				helper.EXPECT().GetSantricityMpathDevice(ref, device_connectivity.SANtricityConfirmAbsent).Return(tc.device, tc.lookupErr)
+			}
+			_, err := node.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{VolumeId: handle, StagingTargetPath: target})
+			if status.Code(err) != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestSANtricityUnstageMountedNative(t *testing.T) {
 	const ref = "03000000600abcdef0123456789abcdef0123456"
 	ctl := gomock.NewController(t)
